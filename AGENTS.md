@@ -75,3 +75,6 @@ design is in `docs/design.md`; read it before changing the architecture, and upd
 - Code in a bare `tokio::spawn` task has no app context: `laravel::now()`, the database and the cache panic there. Use
   `laravel::task::spawn` or `context.scope`, and `spawn_blocking` only for pure CPU work on plain data (decoding
   images). Integration tests run inside an app context and won't catch it.
+- Before building something other Laravel for Rust apps also need (R2 presigned uploads, API key hashing or metering,
+  sitemaps, OG images, cookie consent, PostHog, Resend, Polar billing), search Talira and check kitze's packages
+  (github.com/kitze/laravel-rust-*) first. Keep VisualCI's own OAuth and MCP code (Nathan, 4 Dec 2026).
