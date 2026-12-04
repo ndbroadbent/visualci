@@ -58,6 +58,65 @@ async fn admins(org_id: i64, preference: Option<Preference>) -> laravel::Result<
 /// # Errors
 /// On a database error.
 pub async fn queue(kind: &Kind, to: To, org_id: Option<i64>, dedupe_key: &str) -> laravel::Result<usize> {
+    let mut queued = 0;
+    for e in outgoing(kind, to, org_id, dedupe_key).await? {
+        let inserted: Option<i64> = db::query!(
+            "INSERT INTO emails (kind, dedupe_key, organization_id, user_id, recipient, data) \
+             VALUES ({e.name}, {e.key}, {e.org_id}, {e.user_id}, {e.address}, {e.data}) \
+             ON CONFLICT (dedupe_key) DO NOTHING RETURNING id"
+        )
+        .scalar()
+        .await?;
+        queued += usize::from(inserted.is_some());
+    }
+    if queued > 0 {
+        DeliverEmails.dispatch().await?;
+    }
+    Ok(queued)
+}
+
+/// [`queue`] inside the caller's transaction: the email is recorded only if the change it tells of commits, and a
+/// change that commits always has its email (a plan change whose email was queued after the commit was lost when
+/// queueing failed, and Stripe's retry then saw no change to tell of; sc-9146). Its recipients are read outside the
+/// transaction. Delivery isn't queued: the caller dispatches [`DeliverEmails`] after the commit when this returned
+/// more than 0, and the five-minute run sends it anyway.
+///
+/// # Errors
+/// On a database error.
+pub async fn queue_in(
+    tx: &mut db::AnyTransaction<'_>,
+    kind: &Kind,
+    to: To,
+    org_id: Option<i64>,
+    dedupe_key: &str,
+) -> laravel::Result<usize> {
+    let mut queued = 0;
+    for e in outgoing(kind, to, org_id, dedupe_key).await? {
+        let inserted: Option<i64> = db::query!(
+            tx,
+            "INSERT INTO emails (kind, dedupe_key, organization_id, user_id, recipient, data) \
+             VALUES ({e.name}, {e.key}, {e.org_id}, {e.user_id}, {e.address}, {e.data}) \
+             ON CONFLICT (dedupe_key) DO NOTHING RETURNING id"
+        )
+        .scalar()
+        .await?;
+        queued += usize::from(inserted.is_some());
+    }
+    Ok(queued)
+}
+
+/// One outbox row to record.
+struct Outgoing {
+    name: &'static str,
+    key: String,
+    org_id: Option<i64>,
+    user_id: Option<i64>,
+    address: String,
+    data: serde_json::Value,
+}
+
+/// The rows an email is recorded as: one per recipient, each with its own dedupe key.
+async fn outgoing(kind: &Kind, to: To, org_id: Option<i64>, dedupe_key: &str) -> laravel::Result<Vec<Outgoing>> {
     let org_id = match to {
         To::Billing(o) | To::Admins(o) => Some(o),
         To::User(_) | To::Address(_) => org_id,
@@ -84,22 +143,17 @@ pub async fn queue(kind: &Kind, to: To, org_id: Option<i64>, dedupe_key: &str) -
     };
     let data = serde_json::to_value(kind).map_err(|e| laravel::Error::msg(e.to_string()))?;
     let name = kind.name();
-    let mut queued = 0;
-    for (address, user_id) in recipients {
-        let key = format!("{dedupe_key}:{address}");
-        let inserted: Option<i64> = db::query!(
-            "INSERT INTO emails (kind, dedupe_key, organization_id, user_id, recipient, data) \
-             VALUES ({name}, {key}, {org_id}, {user_id}, {address}, {data}) \
-             ON CONFLICT (dedupe_key) DO NOTHING RETURNING id"
-        )
-        .scalar()
-        .await?;
-        queued += usize::from(inserted.is_some());
-    }
-    if queued > 0 {
-        DeliverEmails.dispatch().await?;
-    }
-    Ok(queued)
+    Ok(recipients
+        .into_iter()
+        .map(|(address, user_id)| Outgoing {
+            name,
+            key: format!("{dedupe_key}:{address}"),
+            org_id,
+            user_id,
+            address,
+            data: data.clone(),
+        })
+        .collect())
 }
 
 /// Send pending emails, up to 50 a run. Each is claimed just before it's sent, so two runs never send one twice; a

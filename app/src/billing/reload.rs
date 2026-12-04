@@ -185,12 +185,7 @@ async fn charge_pack(key: &str, org: &Organization, idempotency: &str) -> larave
             if let Err(e) = stripe::post(key, &format!("invoices/{invoice_id}/void"), &[]).await {
                 tracing::warn!(org_id = org.id, invoice_id, error = %e, "couldn't void a failed reload invoice");
             }
-            super::webhook::record_payment_problem(
-                org.id,
-                "An automatic credit pack was declined. Update the card in Manage billing, then turn automatic packs \
-                 back on.",
-            )
-            .await?;
+            super::webhook::record_payment_problem(org.id, super::webhook::AUTO_PACK_DECLINED).await?;
             let kind = Kind::AutoBuyPaused(Paused::Declined(decline_reason(&reason)));
             let dedupe = format!("auto_buy_declined:{}:{invoice_id}", org.id);
             if let Err(e) = notify::queue(&kind, To::Billing(org.id), None, &dedupe).await {

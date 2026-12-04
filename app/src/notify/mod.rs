@@ -10,7 +10,7 @@ pub mod outbox;
 pub mod postmark;
 pub mod render;
 
-pub use outbox::{DeliverEmails, To, queue};
+pub use outbox::{DeliverEmails, To, queue, queue_in};
 pub use render::{About, Kind, Paused, Preference, Rendered, render};
 
 use laravel::event::{Event, listener};

@@ -136,8 +136,24 @@ pub async fn checkout(
         ("subscription_data[billing_mode][type]", "flexible".to_string()),
     ];
     form.extend(checkout_tax_fields());
-    let body = stripe::post(key, "checkout/sessions", &form).await?;
+    // Two tabs (or a double click) within the same half hour get the same Checkout session, so they can't start two
+    // subscriptions (sc-9146; the webhook still keeps the first if two finish). The session expires at the end of the
+    // next half hour, so the request is the same in every call of the window, as an idempotency key needs.
+    let (idempotency, expires_at) = checkout_window(org.id, laravel::now().timestamp().as_second());
+    form.push(("expires_at", expires_at.to_string()));
+    let body = stripe::request(key, Method::Post, "checkout/sessions", &form, Some(&idempotency)).await?;
     Ok(Json(json!({ "url": body["url"] })))
+}
+
+/// Checkout windows are half an hour.
+const CHECKOUT_WINDOW_SECONDS: i64 = 30 * 60;
+
+/// The Team Checkout's idempotency key for `org` at `now` (Unix seconds), and when its session expires: the end of the
+/// next window, 30 to 60 minutes away (Stripe allows 30 minutes to a day).
+#[must_use]
+pub fn checkout_window(org: i64, now: i64) -> (String, i64) {
+    let window = now.div_euclid(CHECKOUT_WINDOW_SECONDS);
+    (format!("visualci-team-checkout-{org}-{window}"), (window + 2) * CHECKOUT_WINDOW_SECONDS)
 }
 
 #[laravel::input]
@@ -206,9 +222,15 @@ pub async fn set_auto_reload(
     }
     let org = billing_org(&user, &org).await?;
     let (id, packs) = (org.id, p.packs);
+    // Turning automatic packs back on clears the problems that asked for it (a declined pack, a failed invoice), not
+    // a second subscription, an unpaid one or a project that left the open source pool (sc-9146).
+    let (declined, advice) =
+        (super::webhook::AUTO_PACK_DECLINED, format!("%{}", super::webhook::INVOICE_FAILED_ADVICE));
     db::query!(
-        "UPDATE organizations SET auto_reload_packs = {packs}, reloads_paused_at = NULL, billing_problem = NULL, \
-         updated_at = now() WHERE id = {id}"
+        "UPDATE organizations SET auto_reload_packs = {packs}, reloads_paused_at = NULL, \
+           billing_problem = CASE WHEN billing_problem = {declined} OR billing_problem LIKE {advice} THEN NULL \
+             ELSE billing_problem END, \
+           updated_at = now() WHERE id = {id}"
     )
     .update()
     .await?;

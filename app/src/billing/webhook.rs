@@ -1,10 +1,12 @@
 //! Stripe's webhook (`POST /webhooks/stripe`), ported from today's server. Every event is safe to receive twice.
 //!
 //! - `checkout.session.completed`: a subscription moves the organization to Team; a paid pack adds its credits.
+//! - `checkout.session.async_payment_succeeded`: a pack paid by a method that settles later (a bank debit) adds its
+//!   credits then.
 //! - `customer.subscription.updated`: active keeps it on Team; past due or unpaid shows a billing problem.
 //! - `customer.subscription.deleted`: back to Free.
-//! - `invoice.paid`: an automatic reload's credits (if the reload itself didn't record them), and any billing problem
-//!   is over.
+//! - `invoice.paid`: an automatic reload's credits (if the reload itself didn't record them), and the billing problem
+//!   that invoice caused is over (another problem stays).
 //! - `invoice.payment_failed`: shows the problem and pauses automatic reloads.
 //!
 //! Subscription events apply only to the organization's own subscription, and only when newer than the last one
@@ -62,7 +64,9 @@ pub async fn handle(
                 }
             }
         }
-        "checkout.session.completed" if object["mode"] == "payment" && object["metadata"]["kind"] == "credit_pack" => {
+        "checkout.session.completed" | "checkout.session.async_payment_succeeded"
+            if object["mode"] == "payment" && object["metadata"]["kind"] == "credit_pack" =>
+        {
             let packs: i64 = object["metadata"]["packs"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
             if packs == 0 {
                 return Err(laravel::abort_with(400, "session without VisualCI metadata"));
@@ -117,22 +121,20 @@ pub async fn handle(
             {
                 add_purchased_credits(org_id, CREDIT_PACK.credits, &format!("auto-reload: {invoice}")).await?;
             }
-            // A paid invoice settles a payment problem, not a second subscription.
+            // A paid invoice settles the problem it caused: its own failed payment, and a subscription's failed or
+            // unpaid renewal when it's the subscription's invoice. A second subscription, a declined automatic pack or
+            // a project that left the open source pool stays.
+            let settled = json!(settled_by(object));
             db::query!(
                 "UPDATE organizations SET billing_problem = NULL, updated_at = now() \
-                 WHERE id = {org_id} AND billing_problem IS DISTINCT FROM {TWO_SUBSCRIPTIONS}"
+                 WHERE id = {org_id} AND billing_problem IN (SELECT jsonb_array_elements_text({settled}::jsonb))"
             )
             .update()
             .await?;
         }
         "invoice.payment_failed" => {
-            let number = object["number"].as_str().unwrap_or("an invoice");
             // Stripe emails the failed payment itself; a declined automatic pack has its own email (the reload)
-            record_payment_problem(
-                org_id,
-                &format!("Payment for {number} failed. Update the card in Manage billing, then turn reloads back on."),
-            )
-            .await?;
+            record_payment_problem(org_id, &invoice_failed(object)).await?;
         }
         _ => return Ok(Json(json!({ "ignored": true }))),
     }
@@ -148,6 +150,31 @@ async fn org_for(object: &Value) -> laravel::Result<Option<i64>> {
     let customer = object["customer"].as_str().or_else(|| object["customer"]["id"].as_str());
     let Some(customer) = customer else { return Ok(None) };
     db::query!("SELECT id FROM organizations WHERE stripe_customer_id = {customer}").scalar().await
+}
+
+/// The problem a failed invoice shows ("Payment for VCI-0012 failed. …").
+fn invoice_failed(invoice: &Value) -> String {
+    let number = invoice["number"].as_str().unwrap_or("an invoice");
+    format!("Payment for {number} failed. {INVOICE_FAILED_ADVICE}")
+}
+
+/// The end of every failed invoice's problem ([`invoice_failed`]): turning automatic packs back on clears it.
+pub const INVOICE_FAILED_ADVICE: &str = "Update the card in Manage billing, then turn reloads back on.";
+
+/// A declined automatic pack ([`super::reload`]): turning automatic packs back on clears it.
+pub const AUTO_PACK_DECLINED: &str =
+    "An automatic credit pack was declined. Update the card in Manage billing, then turn automatic packs back on.";
+
+/// The problems a paid invoice settles: its own failed payment, and for a subscription's invoice, the subscription's
+/// failed or unpaid renewal.
+fn settled_by(invoice: &Value) -> Vec<String> {
+    let mut settled = vec![invoice_failed(invoice)];
+    let subscription =
+        invoice["subscription"].as_str().or_else(|| invoice["parent"]["subscription_details"]["subscription"].as_str());
+    if subscription.is_some() || invoice["billing_reason"].as_str().is_some_and(|r| r.starts_with("subscription")) {
+        settled.extend([PAYMENT_FAILED.to_string(), UNPAID.to_string()]);
+    }
+    settled
 }
 
 const TWO_SUBSCRIPTIONS: &str = "This organization has two Team subscriptions. Cancel one in Manage billing.";
@@ -215,21 +242,30 @@ async fn subscription_event(org_id: i64, created: i64, change: Change) -> larave
             }
             Change::Nothing => {}
         }
-        Ok(Some(before))
+        // The email is recorded with the change, so a change that commits always has it: queued after the commit, a
+        // failure to queue lost it for good, since Stripe's retry finds the plan already changed (sc-9146).
+        let mut emailed = 0;
+        if let Change::Plan { plan, .. } = &change
+            && before != *plan
+        {
+            let kind =
+                Kind::PlanChanged { from: plan_by_id(&before).name.to_string(), to: plan_by_id(plan).name.to_string() };
+            let dedupe = format!("plan_changed:{org_id}:{plan}:{created}");
+            emailed = notify::queue_in(tx, &kind, To::Billing(org_id), None, &dedupe).await?;
+        }
+        Ok(Some(emailed))
     })
     .await?;
-    let Some(before) = changed else { return Ok(false) };
+    let Some(emailed) = changed else { return Ok(false) };
+    if emailed > 0
+        && let Err(e) = notify::DeliverEmails.dispatch().await
+    {
+        // Recorded: the five-minute run sends it.
+        tracing::warn!(org_id, error = %e, "couldn't queue the plan change email's delivery");
+    }
     match change {
         Change::Plan { plan, .. } => {
             tracing::info!(org_id, plan, "plan changed");
-            if before != plan {
-                let kind = Kind::PlanChanged {
-                    from: plan_by_id(&before).name.to_string(),
-                    to: plan_by_id(plan).name.to_string(),
-                };
-                notify::queue(&kind, To::Billing(org_id), None, &format!("plan_changed:{org_id}:{plan}:{created}"))
-                    .await?;
-            }
         }
         Change::Problem(message) => tracing::warn!(org_id, message, "billing problem"),
         Change::Nothing => {}
