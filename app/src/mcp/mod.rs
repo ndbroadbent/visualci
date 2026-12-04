@@ -1218,7 +1218,10 @@ impl VisualCi {
                     v["url"] = json!(snapshot_url(e));
                     v
                 }),
-                "pages": pages.map(Vec::len),
+                // The head's page count (the base's for a removed snapshot), and the base's: the comparison's
+                // positions outnumber both when a reflow added and removed pages (sc-9184).
+                "pages": pages.map(|p| crate::domain::pages::shown_count(page_counts(p))),
+                "base_pages": pages.map(|p| page_counts(p).0),
                 "changed_pages": pages.map(|p| p.iter().filter(|p| p.state == "changed").count()),
                 "moved_lines": review_detail.as_ref().map_or(0, |d| d.moved.len()),
             });
@@ -1457,6 +1460,7 @@ impl VisualCi {
             return Ok(CallToolResult::success(content));
         }
         let (pages, moved) = (review_detail.pages, review_detail.moved);
+        let (base_pages, head_pages) = page_counts(&pages);
 
         // Changed pages first; with none (an unchanged snapshot), the first pages, so any snapshot can be looked at.
         let wanted: Vec<i32> = match &args.pages {
@@ -1511,6 +1515,10 @@ impl VisualCi {
             "url": url,
             "compared_with": compared_with,
             "open_comment_threads": open_threads,
+            // Each side's page count: `pages` lists aligned positions, more than either side has when a reflow added
+            // and removed pages (sc-9184).
+            "base_pages": base_pages,
+            "head_pages": head_pages,
             "pages": summary,
             "moved_lines": moved.iter().map(|m| json!({ "text": m.text, "from_page": m.from_page + 1, "to_page": m.to_page + 1 })).collect::<Vec<_>>(),
         });
@@ -2361,6 +2369,11 @@ pub async fn handle(principal: Result<Principal, laravel::Error>, request: axum:
 }
 
 /// The bearer token of a request, if it sent one.
+/// Each side's page count, `(base, head)` ([`crate::domain::pages::side_counts`]).
+fn page_counts(pages: &[crate::domain::detail::PageDetail]) -> (usize, usize) {
+    crate::domain::pages::side_counts(pages.iter().map(|p| (p.base_index, p.head_index)))
+}
+
 fn bearer(request: &axum::extract::Request) -> Option<&str> {
     oauth_provider::bearer(request.headers().get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()))
 }

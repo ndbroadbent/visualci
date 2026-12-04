@@ -68,6 +68,7 @@ mod staff;
 mod staff_commands;
 mod storage;
 mod storage_blobs;
+mod summaries;
 mod sweep;
 mod tokens;
 mod ui;

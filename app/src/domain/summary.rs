@@ -103,6 +103,19 @@ async fn describe(s: &Snapshot) -> laravel::Result<String> {
         }
     }
     let mut out = Vec::new();
+    // A document whose page count changed leads with both counts: its rows are aligned positions, so "1 page added,
+    // 3 pages removed" for 34 pages becoming 32 reads as a strange change (sc-9184). Pages added and removed are then
+    // that alignment's detail, left to the snapshot's page.
+    let (base_count, head_count) = super::pages::side_counts(pages.iter().map(|p| (p.base_index, p.head_index)));
+    let recounted = s.kind != "image" && base_count > 0 && head_count > 0 && base_count != head_count;
+    if recounted {
+        let (more, word) = if head_count > base_count {
+            (head_count - base_count, "more")
+        } else {
+            (base_count - head_count, "fewer")
+        };
+        out.push(format!("{base_count} → {head_count} pages ({more} {word})"));
+    }
     if !changed_pages.is_empty() {
         let which = if s.kind == "image" {
             "changed".to_string()
@@ -116,10 +129,10 @@ async fn describe(s: &Snapshot) -> laravel::Result<String> {
             which
         });
     }
-    if inserted > 0 {
+    if inserted > 0 && !recounted {
         out.push(format!("{inserted} {} added", plural(inserted, "page", "pages")));
     }
-    if deleted > 0 {
+    if deleted > 0 && !recounted {
         out.push(format!("{deleted} {} removed", plural(deleted, "page", "pages")));
     }
     Ok(if out.is_empty() { "changed".to_string() } else { out.join(", ") })

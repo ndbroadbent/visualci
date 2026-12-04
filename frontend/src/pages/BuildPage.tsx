@@ -495,7 +495,11 @@ function SnapshotItem({
             {s.kind === 'document' && (
               <span>
                 {' '}
-                {s.state === 'changed' ? `${s.changed_pages} of ${plural(s.pages, 'page')} changed` : plural(s.pages, 'page')}
+                {s.state === 'changed' && s.base_pages && s.base_pages !== s.pages
+                  ? `${s.base_pages} → ${plural(s.pages, 'page')}, ${s.changed_pages} changed`
+                  : s.state === 'changed'
+                    ? `${s.changed_pages} of ${plural(s.pages, 'page')} changed`
+                    : plural(s.pages, 'page')}
               </span>
             )}
           </span>

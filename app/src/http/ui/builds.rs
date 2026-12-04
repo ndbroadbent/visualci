@@ -155,6 +155,7 @@ pub async fn show_build(auth: Auth<User>, Params((org, project, number)): Params
             for s in &list {
                 let pages = pages_of.get(&s.id).map(Vec::as_slice).unwrap_or_default();
                 let changed = pages.iter().filter(|p| p.state == "changed").count();
+                let counts = crate::domain::pages::side_counts(pages.iter().map(|p| (p.base_index, p.head_index)));
                 let thumb =
                     thumb_of(s).filter(|sha| stored.contains(sha)).and_then(|sha| store.download_url(&sha).ok());
                 // Text snapshots: lines added and removed by the change, for the build's list.
@@ -174,7 +175,10 @@ pub async fn show_build(auth: Auth<User>, Params((org, project, number)): Params
                     "state": s.state,
                     "review": s.review,
                     "error": s.error,
-                    "pages": pages.len(),
+                    // The head's page count (the base's for a removed snapshot), and the base's: a comparison's rows
+                    // are aligned positions, more than either side's pages when pages were added and removed.
+                    "pages": crate::domain::pages::shown_count(counts),
+                    "base_pages": counts.0,
                     "changed_pages": changed,
                     "change": sizes.get(&s.id),
                     "approved_elsewhere": elsewhere.remove(&s.id),

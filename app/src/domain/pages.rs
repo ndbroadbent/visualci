@@ -29,6 +29,23 @@ pub struct Page {
     pub diff_id: Option<i64>,
 }
 
+/// How many pages each side has, `(base, head)`, from the pages' indexes. A comparison's rows are aligned positions: a
+/// reflowed document with pages inserted and removed has more rows than either side has pages (34 base pages and 32
+/// head pages aligned over 35 rows), so a page count is never the row count (sc-9184).
+pub fn side_counts(indexes: impl IntoIterator<Item = (Option<i32>, Option<i32>)>) -> (usize, usize) {
+    let (mut base, mut head) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    for (b, h) in indexes {
+        base.extend(b);
+        head.extend(h);
+    }
+    (base.len(), head.len())
+}
+
+/// The page count to show for a snapshot: its head's, or its base's when it has no head (a removed snapshot).
+pub const fn shown_count((base, head): (usize, usize)) -> usize {
+    if head == 0 { base } else { head }
+}
+
 struct Row {
     snapshot_id: i64,
     position: i32,

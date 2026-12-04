@@ -424,7 +424,10 @@ export type SnapshotRow = {
   state: SnapshotState
   review: SnapshotReview
   error: string | null
+  /** The head's page count (the base's for a removed snapshot). */
   pages: number
+  /** The base's page count: differs from `pages` when the document gained or lost pages. */
+  base_pages: number
   changed_pages: number
   /** How big the change is: the largest share of a page (or of the lines) that changed, and how many pixels (or
    * lines). The build lists the biggest first. */
