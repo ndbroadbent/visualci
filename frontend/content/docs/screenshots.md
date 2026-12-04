@@ -36,6 +36,16 @@ The threshold is the colour difference (0 to 1) below which two pixels count as 
 
 Screenshots that differ between runs of the same commit show up as changes. [Deterministic screenshots](/docs/screenshots/deterministic/) covers the usual causes (the clock, randomness, fonts, animations, the network) and how to pin each one.
 
+## When the code under test crashes
+
+A test that crashes before its screenshot shows that snapshot as removed. Report the crash under the snapshot's name instead:
+
+```sh
+visualci fail checkout/desktop --kind image --message "TimeoutError: waiting for #pay"
+```
+
+The build shows `checkout/desktop` as **failed**, with your message beside the last approved screenshot, and the build fails with "1 snapshot failed". The last approved screenshot stays the baseline. A name ending in `.png`, `.jpg` or `.webp` is an image without `--kind`. A test helper that writes a manifest adds `{"name": "checkout/desktop", "kind": "image", "error": "..."}` with no `path`.
+
 ## Your test tool
 
 - [Playwright](/docs/screenshots/playwright/)

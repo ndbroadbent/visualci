@@ -63,6 +63,16 @@ For each changed page, `get_snapshot` (and the web app) shows:
 - lines that moved to another page, the usual sign of a page-break bug;
 - inserted and removed pages, next to an empty slot on the other side.
 
+## When the code under test crashes
+
+A test that crashes doesn't write its PDF, and a snapshot that isn't sent shows as removed. Report the crash under the snapshot's own name instead, with what went wrong:
+
+```sh
+visualci fail invoices/acme --message "AttributeError: 'NoneType' object has no attribute 'total'"
+```
+
+The build then shows `invoices/acme` as **failed**, with your message beside the last approved version, and the build fails with "1 snapshot failed", as it does for a PDF that never arrived. The last approved version stays the baseline: once the test is fixed, its PDF is compared with that. `--message-file` reads a stack trace from a file. A test helper that writes a manifest adds `{"name": "invoices/acme", "error": "..."}` with no `path`.
+
 ## Two PDFs, once
 
 To compare two PDFs without setting anything up, [Compare two PDFs](https://visualci.com/tools/compare-pdfs/) runs the same comparison in your browser, and the files are never uploaded.

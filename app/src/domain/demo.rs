@@ -446,6 +446,7 @@ impl Seeder<'_> {
                 format: None,
                 meta: serde_json::json!({}),
                 ignore: None,
+                error: None,
             }
         };
         let size_of = |bytes: &[u8]| i64::try_from(bytes.len()).unwrap_or(i64::MAX);

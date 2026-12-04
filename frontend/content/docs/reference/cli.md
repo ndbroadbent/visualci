@@ -38,7 +38,7 @@ Adds files or directories of them to a build: PDFs, PNG, JPEG and WebP images, a
 | `--threshold <0..1>` | 0 is exact; above 0, the colour difference below which two pixels count as the same. |
 | `--engine pdfbox\|mutool` | The renderer for these PDFs. Default: the project's. |
 | `--format text\|json\|html` | How text files are compared. Default: from each file's extension, else plain text. |
-| `--manifest <file>` | A JSON array or JSON Lines of `{"name", "path", "platform"?, "threshold"?, "engine"?, "format"?, "ignore"?}`, for test helpers that choose names themselves. `ignore` is `{"json_paths": [...], "text_patterns": [...]}` for that snapshot only. |
+| `--manifest <file>` | A JSON array or JSON Lines of `{"name", "path", "platform"?, "threshold"?, "engine"?, "format"?, "ignore"?}`, for test helpers that choose names themselves. `ignore` is `{"json_paths": [...], "text_patterns": [...]}` for that snapshot only. A test that crashed before writing its file adds `{"name", "error", "kind"?}` with no `path`, as `visualci fail` does. |
 | `--allow-empty` | Succeed when there's nothing to upload. Without it, an upload that finds no snapshot files is an error. |
 
 `upload` sends each image by its file's SHA-256 alone, without decoding it: a file VisualCI already has isn't uploaded,
@@ -53,6 +53,18 @@ were unchanged. `VISUALCI_GROUPS=0` turns this off, and `VISUALCI_GROUPS=1` uses
 ## visualci snapshot
 
 `visualci snapshot <name> <file>` adds one file under the given name. It takes the same options as `upload`, except `--manifest`.
+
+## visualci fail
+
+`visualci fail <name> --message "<what went wrong>"` reports that a test crashed before it wrote a snapshot's file. The build shows the snapshot as failed under its own name, with the message beside the last approved version, instead of as removed, and the build fails. The last approved version stays the baseline.
+
+| Option | |
+| --- | --- |
+| `--message <text>` | What went wrong. |
+| `--message-file <file>` | Read the message from a file instead, such as a stack trace. Messages over 16 KB are cut. |
+| `--kind <kind>` | `document`, `image` or `text`. Default: from the name's extension (`.png` an image, `.json` text), else a document. |
+| `--platform <tag>` | The snapshot's platform, as its file would have been sent. |
+| `--build <id>` | The build (default `$VISUALCI_BUILD_ID`). |
 
 ## visualci compare
 

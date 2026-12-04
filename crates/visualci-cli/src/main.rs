@@ -139,7 +139,9 @@ enum Command {
         paths: Vec<PathBuf>,
         /// A file listing snapshots, as a JSON array or JSON Lines: `{"name", "path", "platform"?, "threshold"?,
         /// "engine"?, "format"?, "ignore"?}`. Used by client libraries and test helpers, which choose names
-        /// themselves. `ignore` (`{"json_paths": [...], "text_patterns": [...]}`) applies to that snapshot only.
+        /// themselves. `ignore` (`{"json_paths": [...], "text_patterns": [...]}`) applies to that snapshot only. A test
+        /// that crashed before writing its file sends `{"name", "error", "kind"?}` with no `path`: the snapshot shows
+        /// as failed under its own name.
         #[arg(long)]
         manifest: Option<PathBuf>,
         /// The build (default $VISUALCI_BUILD_ID).
@@ -150,6 +152,30 @@ enum Command {
         allow_empty: bool,
         #[command(flatten)]
         snapshot: SnapshotOptions,
+        #[command(flatten)]
+        connection: Connection,
+    },
+    /// Report that a test crashed before it wrote a snapshot's file: the build shows the snapshot as failed under its
+    /// own name, with this message beside the last approved version, instead of "removed". The build fails, as it does
+    /// for a file that never arrived.
+    ///
+    ///   visualci fail invoices/acme --message "AttributeError: 'NoneType' object has no attribute 'total'"
+    Fail {
+        /// The snapshot's name, as the test would have sent it.
+        name: String,
+        /// What went wrong: the error and, ideally, where.
+        #[arg(long, required_unless_present = "message_file", conflicts_with = "message_file")]
+        message: Option<String>,
+        /// Read the message from this file (a stack trace, the test's output).
+        #[arg(long)]
+        message_file: Option<PathBuf>,
+        /// `document`, `image` or `text`. Default: from the name's extension, else a document.
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value = "")]
+        platform: String,
+        #[arg(long)]
+        build: Option<String>,
         #[command(flatten)]
         connection: Connection,
     },
@@ -677,6 +703,33 @@ fn run() -> Result<()> {
                 0
             });
         }
+        Command::Fail { name, message, message_file, kind, platform, build, connection } => {
+            let client = Client::from_env(connection.api_url, connection.token, connection.project)?;
+            let message = match (message, message_file) {
+                (Some(m), _) => m,
+                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
+                (None, None) => bail!("give --message or --message-file"),
+            };
+            // The server keeps the message's first 16 KB: a stack trace's top is the part that matters.
+            let message = truncate_bytes(message.trim(), 16 * 1024).to_string();
+            if message.is_empty() {
+                bail!("the message is empty: say what went wrong");
+            }
+            let s = Snapshot {
+                name,
+                platform,
+                path: PathBuf::new(),
+                threshold: None,
+                engine: None,
+                format: None,
+                content: None,
+                ignore: None,
+                error: Some(message),
+                kind,
+            };
+            client.add_snapshots(&build_id(build)?, std::slice::from_ref(&s))?;
+            eprintln!("{} reported as failed", s.name);
+        }
         Command::Snapshot { name, file, build, snapshot, connection } => {
             let client = Client::from_env(connection.api_url, connection.token, connection.project)?;
             let s = Snapshot {
@@ -688,6 +741,8 @@ fn run() -> Result<()> {
                 format: snapshot.format,
                 content: None,
                 ignore: None,
+                error: None,
+                kind: None,
             };
             let (_, uploaded) = client.add_snapshots(&build_id(build)?, &[s])?;
             eprintln!("1 snapshot, {uploaded} uploaded");
@@ -847,20 +902,27 @@ fn send_snapshots(client: &Client, build_id: &str, snapshots: &[Snapshot]) -> Re
         return Ok(());
     }
     let group_depth = config_file::discover().ok().flatten().and_then(|f| f.config.group_depth);
+    // Failures have no file to hash: left out of the manifest, their groups no longer match, and they're always sent.
+    let files: Vec<Snapshot> = snapshots.iter().filter(|s| s.error.is_none()).cloned().collect();
     let entries = client::timed(
-        || format!("hashed {} snapshots for the group check", snapshots.len()),
-        || client::par_map(snapshots, |s| client::registration(s).and_then(|(params, _)| client::entry_of(&params))),
+        || format!("hashed {} snapshots for the group check", files.len()),
+        || client::par_map(&files, |s| client::registration(s).and_then(|(params, _)| client::entry_of(&params))),
     )?;
     let check = client.check_groups(build_id, &entries, group_depth)?;
-    if let Some(n) = check.same_as_build {
+    if let Some(n) = check.same_as_build
+        && files.len() == snapshots.len()
+    {
         eprintln!("{} snapshots: nothing changed since build #{n}", snapshots.len());
         return Ok(());
     }
     let grouping = group_depth
         .map_or(visualci_core::manifest::Grouping::default(), |d| visualci_core::manifest::Grouping::Depth(d as usize));
     let changed: std::collections::HashSet<&str> = check.changed.iter().map(String::as_str).collect();
-    let send: Vec<Snapshot> =
-        snapshots.iter().filter(|s| changed.contains(grouping.key(&s.name).as_str())).cloned().collect();
+    let send: Vec<Snapshot> = snapshots
+        .iter()
+        .filter(|s| s.error.is_some() || changed.contains(grouping.key(&s.name).as_str()))
+        .cloned()
+        .collect();
     let (registered, uploaded) = if send.is_empty() { (0, 0) } else { client.add_snapshots(build_id, &send)? };
     eprintln!(
         "{} snapshots: {} of {} groups unchanged; {registered} sent, {uploaded} uploaded",
@@ -1083,6 +1145,8 @@ fn snapshots_for(paths: &[PathBuf], options: &SnapshotOptions) -> Result<Vec<Sna
                 format: Some(options.format.clone().unwrap_or_else(|| f.format.as_str().to_string())),
                 content: Some(f.content),
                 ignore: None,
+                error: None,
+                kind: None,
             })
             .collect());
     }
@@ -1104,6 +1168,8 @@ fn snapshots_for(paths: &[PathBuf], options: &SnapshotOptions) -> Result<Vec<Sna
             format: options.format.clone(),
             content: None,
             ignore: None,
+            error: None,
+            kind: None,
         })
         .collect())
 }
@@ -1111,7 +1177,15 @@ fn snapshots_for(paths: &[PathBuf], options: &SnapshotOptions) -> Result<Vec<Sna
 #[derive(serde::Deserialize)]
 struct ManifestEntry {
     name: String,
-    path: PathBuf,
+    /// The file. Left out with `error`.
+    #[serde(default)]
+    path: Option<PathBuf>,
+    /// The test crashed before writing the file: the snapshot is sent as failed with this message.
+    #[serde(default)]
+    error: Option<String>,
+    /// A failure's kind (`document`, `image` or `text`).
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     platform: String,
     threshold: Option<f64>,
@@ -1148,19 +1222,31 @@ fn read_manifest(path: &Path) -> Result<Vec<Snapshot>> {
             }
         }
     }
-    Ok(deduped
+    deduped
         .into_iter()
-        .map(|e| Snapshot {
-            name: e.name,
-            platform: e.platform,
-            path: e.path,
-            threshold: e.threshold,
-            engine: e.engine,
-            format: e.format,
-            content: None,
-            ignore: e.ignore,
+        .enumerate()
+        .map(|(i, e)| {
+            let path = match (e.path, &e.error) {
+                (Some(_), Some(_)) => bail!("{} entry {}: give either path or error, not both", path.display(), i + 1),
+                (None, None) => {
+                    bail!("{} entry {}: give the file's path, or error when it wasn't made", path.display(), i + 1)
+                }
+                (path, _) => path.unwrap_or_default(),
+            };
+            Ok(Snapshot {
+                name: e.name,
+                platform: e.platform,
+                path,
+                threshold: e.threshold,
+                engine: e.engine,
+                format: e.format,
+                content: None,
+                ignore: e.ignore,
+                error: e.error,
+                kind: e.kind,
+            })
         })
-        .collect())
+        .collect()
 }
 
 fn print_build(client: &Client, build: &client::Build) -> Result<()> {
@@ -1291,9 +1377,50 @@ fn fonts_differ_only(a: &Path, b: &Path) -> bool {
     matches!((without(a), without(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// The longest start of `text` that fits in `max` bytes, cut at a character boundary.
+fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_manifest_entry_with_an_error_and_no_path_is_a_failure() {
+        let dir = std::env::temp_dir().join(format!("visualci-manifest-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.jsonl");
+        std::fs::write(
+            &manifest,
+            "{\"name\": \"invoices/acme\", \"path\": \"acme.pdf\"}\n{\"name\": \"invoices/globex\", \"error\": \"boom\", \"kind\": \"document\"}\n",
+        )
+        .unwrap();
+        let snapshots = read_manifest(&manifest).unwrap();
+        assert_eq!(snapshots[0].error, None);
+        assert_eq!(snapshots[0].path, PathBuf::from("acme.pdf"));
+        assert_eq!((snapshots[1].error.as_deref(), snapshots[1].kind.as_deref()), (Some("boom"), Some("document")));
+
+        std::fs::write(&manifest, "{\"name\": \"a\", \"path\": \"a.pdf\", \"error\": \"boom\"}\n").unwrap();
+        assert!(format!("{:#}", read_manifest(&manifest).unwrap_err()).contains("not both"));
+        std::fs::write(&manifest, "{\"name\": \"a\"}\n").unwrap();
+        assert!(format!("{:#}", read_manifest(&manifest).unwrap_err()).contains("give the file's path"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_message_is_cut_at_a_character() {
+        assert_eq!(truncate_bytes("héllo", 2), "h");
+        assert_eq!(truncate_bytes("héllo", 3), "hé");
+        assert_eq!(truncate_bytes("hi", 10), "hi");
+    }
 
     #[test]
     fn names_saved_images_by_their_label() {

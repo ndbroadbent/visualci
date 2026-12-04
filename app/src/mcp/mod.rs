@@ -1970,6 +1970,7 @@ impl VisualCi {
                 format: f.format.clone(),
                 meta: f.meta.clone().unwrap_or(serde_json::Value::Null),
                 ignore: f.ignore.clone(),
+                error: None,
             })
             .collect();
         if build.state != "receiving" {

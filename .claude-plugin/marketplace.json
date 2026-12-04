@@ -5,7 +5,7 @@
   "plugins": [
     {
       "name": "visualci",
-      "version": "0.1.61",
+      "version": "0.1.62",
       "description": "Visual regression and snapshot review for PDFs, screenshots, JSON, HTML and text: VisualCI's MCP server and its skills for each CI provider and test tool.",
       "author": { "name": "DocSpring", "url": "https://visualci.com" },
       "homepage": "https://visualci.com/docs/skills/",

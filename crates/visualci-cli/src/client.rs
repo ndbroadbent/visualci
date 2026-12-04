@@ -121,6 +121,26 @@ pub struct Snapshot {
     pub content: Option<Vec<u8>>,
     /// Text: values to ignore in this snapshot only, `{json_paths, text_patterns}`.
     pub ignore: Option<serde_json::Value>,
+    /// The test crashed before it wrote the file (`visualci fail`, or a manifest entry with `error` and no `path`):
+    /// sent with this message and no file, so the build shows the snapshot as failed under its own name.
+    pub error: Option<String>,
+    /// A failure's kind (`document`, `image` or `text`): else from the name's extension, else a document.
+    pub kind: Option<String>,
+}
+
+/// A failure's kind: the one given, else from the name's extension (`.png` an image, `.json` text), else a document.
+#[must_use]
+pub fn failure_kind(name: &str, given: Option<&str>) -> String {
+    if let Some(kind) = given {
+        return kind.to_string();
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => "image",
+        "txt" | "json" | "html" | "htm" | "md" | "xml" | "csv" | "yaml" | "yml" => "text",
+        _ => "document",
+    }
+    .to_string()
 }
 
 impl Client {
@@ -656,6 +676,10 @@ pub struct GroupCheck {
 /// # Errors
 /// When the file can't be read or classified.
 pub fn registration(s: &Snapshot) -> Result<(serde_json::Value, Vec<u8>)> {
+    if let Some(error) = &s.error {
+        let kind = failure_kind(&s.name, s.kind.as_deref());
+        return Ok((json!({ "name": s.name, "platform": s.platform, "kind": kind, "error": error }), Vec::new()));
+    }
     let bytes = match &s.content {
         Some(c) => c.clone(),
         None => std::fs::read(&s.path).with_context(|| format!("reading {}", s.path.display()))?,
@@ -1324,7 +1348,8 @@ mod tests {
                         .map(|s| {
                             json!({
                                 "name": s["name"], "platform": s["platform"], "content_type": s["content_type"],
-                                "upload_url": format!("{base}/blobs/{}", s["sha256"].as_str().unwrap()),
+                                // As the server: no upload for a failure, which has no file.
+                                "upload_url": s["sha256"].as_str().map(|sha| format!("{base}/blobs/{sha}")),
                             })
                         })
                         .collect();
@@ -1356,6 +1381,8 @@ mod tests {
                     format: None,
                     content: None,
                     ignore: None,
+                    error: None,
+                    kind: None,
                 }
             })
             .collect()
@@ -1369,6 +1396,41 @@ mod tests {
         assert_eq!((registered, uploaded), (20, 1));
         assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_is_sent_with_its_message_and_no_file() {
+        let failure = Snapshot {
+            name: "invoices/acme".into(),
+            platform: String::new(),
+            path: PathBuf::from("/no/such/file.pdf"),
+            threshold: None,
+            engine: None,
+            format: None,
+            content: None,
+            ignore: None,
+            error: Some("AttributeError: boom".into()),
+            kind: None,
+        };
+        let (params, bytes) = registration(&failure).unwrap();
+        assert_eq!(
+            params,
+            json!({ "name": "invoices/acme", "platform": "", "kind": "document", "error": "AttributeError: boom" })
+        );
+        assert!(bytes.is_empty(), "nothing is read or uploaded");
+        let (url, puts) = server_and_store(Vec::new());
+        let (registered, uploaded) = api_client(&url).add_snapshots("b1", &[failure]).unwrap();
+        assert_eq!((registered, uploaded), (1, 0));
+        assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_failures_kind_comes_from_its_name_unless_given() {
+        assert_eq!(failure_kind("home/desktop.PNG", None), "image");
+        assert_eq!(failure_kind("api/orders.json", None), "text");
+        assert_eq!(failure_kind("invoices/acme", None), "document");
+        assert_eq!(failure_kind("invoices/acme.pdf", None), "document");
+        assert_eq!(failure_kind("home/desktop", Some("image")), "image");
     }
 
     #[test]
@@ -1413,6 +1475,8 @@ mod tests {
             format: None,
             content,
             ignore: None,
+            error: None,
+            kind: None,
         };
         let mut snaps = Vec::new();
         for i in 0..40u32 {
@@ -1475,6 +1539,8 @@ mod tests {
                     format: None,
                     content: None,
                     ignore: None,
+                    error: None,
+                    kind: None,
                 })
                 .collect()
         };

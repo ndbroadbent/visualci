@@ -549,3 +549,61 @@ async fn a_stored_fractional_threshold_by_glob_validates_and_applies(app: Applic
     assert_eq!(done["warnings"], json!([]), "{done}");
     Ok(())
 }
+
+#[laravel::test]
+async fn a_test_that_crashed_shows_its_snapshot_failed_in_place_and_keeps_the_baseline(
+    app: Application,
+) -> laravel::Result<()> {
+    fixtures::blob_store().await?;
+    let token = project_token().await?;
+    let auth = format!("Bearer {token}");
+    let (red, green) = ([255, 0, 0], [0, 200, 0]);
+    run(&app, &token, "c1", "c0", &[("invoices/acme.png", red), ("invoices/globex.png", green)]).await;
+
+    // #2: the test that draws acme crashed. Its snapshot is sent as a failure, with no file, under its own name.
+    let id = send(&app, &token, "c2", "c1", &[("invoices/globex.png", green)]).await;
+    let snapshots = |entry: Value| {
+        app.post(format!("/api/v1/builds/{id}/snapshots"))
+            .header("authorization", &auth)
+            .json(json!({ "snapshots": [entry] }))
+    };
+    // A failure has no file, and says what went wrong.
+    let with_file = json!({ "name": "invoices/acme.png", "kind": "image", "error": "boom", "sha256": "ab".repeat(32),
+        "size": 3, "content_type": "image/png" });
+    snapshots(with_file).await.assert_status(400);
+    snapshots(json!({ "name": "invoices/acme.png", "error": "  " })).await.assert_status(400);
+    let error = "AttributeError: 'NoneType' object has no attribute 'total'";
+    let failure = json!({ "name": "invoices/acme.png", "kind": "image", "error": error });
+    let answer = snapshots(failure.clone()).await;
+    answer.assert_ok();
+    assert_eq!(answer.json()["snapshots"][0]["upload_url"], Value::Null, "nothing to upload");
+    snapshots(failure).await.assert_ok(); // a retried request
+    let done = finalize(&app, &token, &id).await;
+
+    let one = build_number(1).await?;
+    let base = Snapshot::query()
+        .filter(Snapshot::build_id.eq(one.id) & Snapshot::name.eq("invoices/acme.png"))
+        .first()
+        .await?
+        .expect("#1's acme");
+    let two = build_number(2).await?;
+    let acme = Snapshot::query()
+        .filter(Snapshot::build_id.eq(two.id) & Snapshot::name.eq("invoices/acme.png"))
+        .first()
+        .await?
+        .expect("#2's acme");
+    assert_eq!(acme.state, "failed", "failed in place, not removed");
+    assert_eq!(acme.error.as_deref(), Some(error));
+    assert_eq!(acme.source_blob, None);
+    assert_eq!(acme.base_snapshot_id, Some(base.id), "its page shows the version it would have been compared with");
+    assert_eq!((done["stats"]["failed"].as_i64(), done["stats"]["removed"].as_i64()), (Some(1), Some(0)), "{done}");
+    assert_eq!(done["conclusion"], "failed", "{done}");
+    let project = app::models::Project::find_or_fail(two.project_id).await?;
+    let (_, conclusion, title) = app::forge::checks::check_state(&two, &project, None);
+    assert_eq!((conclusion.as_deref(), title.as_str()), (Some("failure"), "1 snapshot failed"));
+
+    // #3: the test is fixed and draws acme as before: it compares with #1's, which the failure never replaced.
+    let third = run(&app, &token, "c3", "c2", &[("invoices/acme.png", red), ("invoices/globex.png", green)]).await;
+    assert_eq!(third["conclusion"], "unchanged", "{third}");
+    Ok(())
+}

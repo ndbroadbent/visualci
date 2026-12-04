@@ -585,6 +585,15 @@ pub async fn process(build: Build, store: &BlobStore, renderer_version: &str) ->
     for mut snapshot in snapshots {
         seen.insert((snapshot.name.clone(), snapshot.platform.clone()));
         if snapshot.state == "failed" {
+            // A failure stands for the version it was compared with (baselines: approving it keeps that baseline), and
+            // its page shows that version beside the error: a test that crashed (sc-9177) or a file that never came.
+            let key = (snapshot.name.clone(), snapshot.platform.clone());
+            if let Some(base) = base_snapshots.get(&key)
+                && snapshot.base_snapshot_id != Some(base.id)
+            {
+                let base_snapshot_id = Some(base.id);
+                update!(snapshot { base_snapshot_id }).await?;
+            }
             continue;
         }
         // Out of credits part-way through a large build: stop between batches rather than compare the rest

@@ -25,15 +25,19 @@ pub struct SnapshotParams {
     pub name: String,
     #[serde(default)]
     pub platform: String,
+    /// `document`, `image` or `text`. A failure ([`Self::error`]) may leave it out: it's then a document.
+    #[serde(default)]
     pub kind: String,
     /// Documents: the PDF fingerprint. Images: the pixel fingerprint. Text: the SHA-256 of the text. Optional
     /// (sc-8999): without it, the server uses the one it computed for the file, or computes it once the file arrives.
     #[serde(default)]
     pub fingerprint: Option<String>,
-    /// SHA-256 of the file's bytes.
+    /// SHA-256 of the file's bytes. Not with [`Self::error`].
+    #[serde(default)]
     pub sha256: String,
-    #[serde(deserialize_with = "super::lenient::number")]
+    #[serde(default, deserialize_with = "super::lenient::number")]
     pub size: i64,
+    #[serde(default)]
     pub content_type: String,
     #[serde(default, deserialize_with = "super::lenient::optional")]
     pub threshold: Option<f64>,
@@ -48,7 +52,15 @@ pub struct SnapshotParams {
     /// Ignore rules set in the test, for this snapshot only: `{json_paths, text_patterns}`.
     #[serde(default)]
     pub ignore: Option<IgnoreRules>,
+    /// The test crashed before it wrote the file (sc-9177): the snapshot is failed with this message, in place under
+    /// its own name, so the build shows it as failed rather than removed. Sent with no file (`sha256`, `size` and
+    /// `content_type` left out). Approving it keeps the previous baseline.
+    #[serde(default)]
+    pub error: Option<String>,
 }
+
+/// The longest failure message a client may send ([`SnapshotParams::error`]).
+pub const MAX_ERROR_BYTES: usize = 16 * 1024;
 
 /// Part of the error for a snapshot name sent twice to one build with different content (the API answers 409).
 pub const ALREADY_UPLOADED: &str = "already uploaded to this build";
@@ -61,9 +73,6 @@ impl SnapshotParams {
         if self.name.trim().is_empty() || self.name.len() > 500 {
             return Err(format!("snapshot name must be 1 to 500 characters: {:?}", self.name));
         }
-        if self.content_type.is_empty() || self.content_type.len() > 255 {
-            return Err(format!("{}: content_type must be 1 to 255 characters", self.name));
-        }
         if self.meta.to_string().len() > 16 * 1024 {
             return Err(format!("{}: meta must be under 16 KB", self.name));
         }
@@ -73,8 +82,23 @@ impl SnapshotParams {
         if self.platform == CONFIG_PLATFORM {
             return Err(format!("{}: the platform {CONFIG_PLATFORM:?} is reserved", self.name));
         }
-        if !KINDS.contains(&self.kind.as_str()) {
+        if !KINDS.contains(&self.kind()) {
             return Err(format!("{}: kind must be one of {KINDS:?}", self.name));
+        }
+        if let Some(error) = &self.error {
+            if error.trim().is_empty() || error.len() > MAX_ERROR_BYTES {
+                return Err(format!("{}: error must be 1 to {MAX_ERROR_BYTES} bytes", self.name));
+            }
+            if !self.sha256.is_empty() || self.size != 0 || !self.content_type.is_empty() {
+                return Err(format!(
+                    "{}: a failure (error) has no file: leave out sha256, size and content_type",
+                    self.name
+                ));
+            }
+            return Ok(());
+        }
+        if self.content_type.is_empty() || self.content_type.len() > 255 {
+            return Err(format!("{}: content_type must be 1 to 255 characters", self.name));
         }
         // Images are served back (the gallery, on the app's own origin): only image types, never one a browser would
         // run.
@@ -112,9 +136,15 @@ impl SnapshotParams {
         Ok(())
     }
 
+    /// The snapshot's kind: a failure sent without one is a document.
+    #[must_use]
+    pub fn kind(&self) -> &str {
+        if self.kind.is_empty() && self.error.is_some() { "document" } else { &self.kind }
+    }
+
     /// A text snapshot's format: the explicit one, else from the content type, else from the name's extension.
     pub fn text_format(&self) -> Option<Format> {
-        (self.kind == "text")
+        (self.kind() == "text")
             .then(|| Format::detect(self.format.as_deref(), Some(&self.content_type), Some(&self.name)))
     }
 }
@@ -182,7 +212,7 @@ struct Row<'a> {
     kind: &'a str,
     format: Option<String>,
     fingerprint: String,
-    sha256: &'a str,
+    sha256: Option<&'a str>,
     render_id: Option<i64>,
     engine: &'a Option<String>,
     threshold: Option<f64>,
@@ -190,6 +220,8 @@ struct Row<'a> {
     meta: serde_json::Value,
     ignore_rules: serde_json::Value,
     environment: String,
+    state: &'static str,
+    error: Option<&'a str>,
 }
 
 /// Record a snapshot in a build: [`register_all`] for one, with its row.
@@ -252,6 +284,7 @@ pub async fn register_all(
 
     let files: Vec<super::blobs::NewBlob> = params
         .iter()
+        .filter(|p| p.error.is_none())
         .map(|p| super::blobs::NewBlob { sha256: p.sha256.clone(), size: p.size, content_type: p.content_type.clone() })
         .collect();
     let blobs = super::blobs::register_many(&files).await?;
@@ -260,7 +293,11 @@ pub async fn register_all(
         .map(|p| {
             p.fingerprint
                 .clone()
-                .or_else(|| super::blobs::known_fingerprint(&p.kind, blobs.get(&p.sha256), &p.sha256))
+                .or_else(|| {
+                    p.error
+                        .is_none()
+                        .then(|| super::blobs::known_fingerprint(p.kind(), blobs.get(&p.sha256), &p.sha256))?
+                })
                 .unwrap_or_default()
         })
         .collect();
@@ -270,14 +307,14 @@ pub async fn register_all(
         .iter()
         .zip(&fingerprints)
         .zip(&renderer_keys)
-        .filter(|((p, fp), _)| p.kind == "document" && !fp.is_empty())
+        .filter(|((p, fp), _)| p.kind() == "document" && p.error.is_none() && !fp.is_empty())
         .map(|((_, fp), key)| (fp.clone(), key.clone()))
         .collect();
     wanted.sort_unstable();
     wanted.dedup();
     let renders = usable_renders(build.project_id, &wanted).await?;
     let render_of = |i: usize| -> Option<i64> {
-        (params[i].kind == "document" && !fingerprints[i].is_empty())
+        (params[i].kind() == "document" && params[i].error.is_none() && !fingerprints[i].is_empty())
             .then(|| renders.get(&(fingerprints[i].clone(), renderer_keys[i].clone())).copied())
             .flatten()
     };
@@ -295,17 +332,19 @@ pub async fn register_all(
                 group_key: grouping.key(&p.name),
                 name: &p.name,
                 platform: &p.platform,
-                kind: &p.kind,
+                kind: p.kind(),
                 format: p.text_format().map(|f| f.as_str().to_string()),
                 fingerprint: fingerprints[i].clone(),
-                sha256: &p.sha256,
+                sha256: p.error.is_none().then_some(p.sha256.as_str()),
                 render_id: render_of(i),
                 engine: &p.engine,
                 threshold: p.threshold,
                 aa: p.ignore_anti_aliasing,
                 meta: if p.meta.is_null() { serde_json::json!({}) } else { p.meta.clone() },
                 ignore_rules: serde_json::to_value(p.ignore.clone().unwrap_or_default()).unwrap_or_default(),
-                environment: super::environments::for_kind(&p.kind, &build.environment),
+                environment: super::environments::for_kind(p.kind(), &build.environment),
+                state: if p.error.is_some() { "failed" } else { "pending" },
+                error: p.error.as_deref(),
             }
         })
         .collect();
@@ -316,17 +355,18 @@ pub async fn register_all(
     for chunk in rows.chunks(2_000) {
         let returned = db::query!(
             "INSERT INTO snapshots (pid, build_id, group_key, name, platform, kind, format, source_fingerprint, \
-               source_blob, render_id, engine, threshold, ignore_anti_aliasing, meta, ignore_rules, environment) \
+               source_blob, render_id, engine, threshold, ignore_anti_aliasing, meta, ignore_rules, environment, state, \
+               error) \
              VALUES {...chunk(pid, build_id, group_key, name, platform, kind, format, fingerprint, sha256, render_id, \
-               engine, threshold, aa, meta, ignore_rules, environment)} \
+               engine, threshold, aa, meta, ignore_rules, environment, state, error)} \
              ON CONFLICT (build_id, name, platform) DO UPDATE SET kind = EXCLUDED.kind, format = EXCLUDED.format, \
                source_fingerprint = EXCLUDED.source_fingerprint, source_blob = EXCLUDED.source_blob, \
                render_id = EXCLUDED.render_id, engine = EXCLUDED.engine, threshold = EXCLUDED.threshold, \
                ignore_anti_aliasing = EXCLUDED.ignore_anti_aliasing, meta = EXCLUDED.meta, \
                ignore_rules = EXCLUDED.ignore_rules, environment = EXCLUDED.environment, state = EXCLUDED.state, \
                matched_environment = NULL, baseline_id = NULL, group_key = EXCLUDED.group_key, carried_forward = false, \
-               base_snapshot_id = NULL, review = NULL, error = NULL, updated_at = now() \
-             WHERE snapshots.carried_forward OR snapshots.source_blob = EXCLUDED.source_blob \
+               base_snapshot_id = NULL, review = NULL, error = EXCLUDED.error, updated_at = now() \
+             WHERE snapshots.carried_forward OR snapshots.source_blob IS NOT DISTINCT FROM EXCLUDED.source_blob \
              RETURNING name, platform"
         )
         .select()
@@ -346,7 +386,7 @@ pub async fn register_all(
             Registered {
                 name: p.name.clone(),
                 platform: p.platform.clone(),
-                needs_upload: render_of(i).is_none() && !uploaded,
+                needs_upload: params[i].error.is_none() && render_of(i).is_none() && !uploaded,
             }
         })
         .collect()))
