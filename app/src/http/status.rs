@@ -184,7 +184,7 @@ async fn numbers() -> laravel::Result<Json<Value>> {
              AS empty_groups, \
            (SELECT COUNT(*) FROM gallery_purge_failures WHERE created_at > now() - interval '7 days')::BIGINT \
              AS gallery_purges_failed, \
-           (SELECT COUNT(*) FROM failed_jobs WHERE failed_at > now() - interval '24 hours' \
+           (SELECT COUNT(*) FROM failed_jobs WHERE failed_at > now() - interval '1 hour' \
              AND (payload LIKE '%forge.check%' OR payload LIKE '%forge.pr_comment%'))::BIGINT AS forge_posts_failed, \
            (SELECT COUNT(*) FROM jobs WHERE attempts >= 3 \
              AND (payload LIKE '%forge.check%' OR payload LIKE '%forge.pr_comment%'))::BIGINT AS forge_posts_retrying, \
@@ -223,9 +223,10 @@ async fn numbers() -> laravel::Result<Json<Value>> {
         "empty_groups": get("empty_groups")?,
         // Gallery purges that used up their retries in the last week: Cloudflare may serve stale screenshots.
         "gallery_purges_failed": get("gallery_purges_failed")?,
-        // Checks and pull request comments the forge refused until they used up their retries, in the last day: a pull
+        // Checks and pull request comments the forge refused until they used up their retries, in the last hour: a pull
         // request then waits for a VisualCI check that never comes. Always 0 (3 Dec 2026: GitHub refused every check
-        // waiting for review for hours, and nothing alerted).
+        // waiting for review for hours, and nothing alerted). An hour, not a day, so one failure alerts for an hour and
+        // then clears, rather than hiding the next one for a day (sc-9145).
         "forge_posts_failed": get("forge_posts_failed")?,
         // Posts on their third try or later, still retrying: a refusal that's about to become a failure.
         "forge_posts_retrying": get("forge_posts_retrying")?,
