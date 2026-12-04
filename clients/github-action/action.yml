@@ -45,7 +45,7 @@ inputs:
       The visualci CLI release to install. Default: the release this tag of the action came with, so @v0 installs the
       newest. Pin it to keep a release from changing a build.
     required: false
-    default: "0.2.26"
+    default: "0.2.27"
   cli:
     description: A visualci binary to use instead of installing a release (VisualCI's own CI tests its latest CLI).
     required: false
